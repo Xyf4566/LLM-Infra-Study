@@ -12,6 +12,7 @@
 - [第三章：Transformer——从注意力到语言模型](03-transformers.md)
 - [第四章：预训练与评估](04-pretraining.md)
 - [第五章：后训练原理](05-post-training.md)
+- [第六章：推理机制](06-inference.md)
 - [第七章：GPU 与性能分析](07-gpu-performance.md)
 - [第二章交互演示：mini-batch 与梯度](visuals/02-mini-batch-gradients.html)
 - [第一章实验 Notebook](../experiments/01-ngram/ngram.ipynb) · [第二章前向计算 Notebook](../experiments/02-neural-lm/forward.ipynb)
