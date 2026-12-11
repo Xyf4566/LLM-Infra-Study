@@ -2783,6 +2783,39 @@
       "content": "两题都对。分成两个 512-token 块时，首 token 在 88 ms 到达，旧请求每 44 ms 出一个 token，三种方案中只有这一种同时满足 100 ms 和 45 ms 两个上限。第二题沿用正文的 256-token 分块：原位置 300 本可读取 0–300，清空第一块的 KV 后只剩 256–300，丢失了 0–255。",
       "channel": "final",
       "sequence": 334
+    },
+    {
+      "id": 335,
+      "role": "assistant",
+      "content": "# 第七章 GPU 与性能分析\n\n## 7.1 训练流水线的关键路径\n\n第六章里，调度器要决定哪些请求能一起跑。换到训练，先看另一个问题：**GPU 做完当前这批时，下一批数据准备好了吗？**\n\n接着上次预览的例子，每次更新处理 4,000 个有效 token。GPU 依次执行数据复制、前向、反向和参数更新，共用 \\(4+16+24+6=50\\) ms。现在把 CPU 准备下一批的耗时从 18 ms 改为 **60 ms**。假设两条路径同时开始，能充分重叠。\n\n| 时间段 | GPU 处理当前批次 | CPU 准备下一批 |\n|---|---|---|\n| 0–4 ms | 复制数据到设备 | 准备中 |\n| 4–20 ms | 前向 | 准备中 |\n| 20–44 ms | 反向 | 准备中 |\n| 44–50 ms | 更新参数 | 准备中 |\n| 50–60 ms | 等待下一批 | 准备中，60 ms 时就绪 |\n\n看最后一行。GPU 每轮工作 50 ms，随后有 10 ms 空档。稳定运行时，每隔 60 ms 才能开始下一轮，所以当前吞吐约为 \\(4{,}000/0.060=66{,}667\\) token/s。\n\n这里有个容易误判的地方：反向传播占了 GPU 工作时间的 48%，是最大的单项。要判断优化它能省下多少**端到端时间**，可以把反向结束后的所有 GPU 工作一起往前移，再看下一批能否更早开始。\n\n**理解检查**\n\n现在只能选一项优化，其他条件保持相同。\n\n- **方案 A** 把 GPU 反向传播从 24 ms 缩短到 12 ms。\n- **方案 B** 把 CPU 准备下一批从 60 ms 缩短到 40 ms。\n\n两种方案下，下一轮分别能在第几毫秒开始？你会选哪一种？算一下所选方案的有效 token/s，并指出新的瓶颈在哪里。",
+      "channel": "final",
+      "sequence": 335
+    },
+    {
+      "id": 336,
+      "role": "user",
+      "content": "方案A从60ms开始，方案B从50ms开始，应该选方案B，吞吐是80,000 token/s，新的瓶颈在**GPU 计算路径**  。我们继续",
+      "sequence": 336
+    },
+    {
+      "id": 337,
+      "role": "assistant",
+      "content": "方案 A 的 GPU 路径缩到 38 ms，等数据的空档从 10 ms 扩大到 22 ms，下一轮仍在第 60 ms 开始。方案 B 把准备时间压到 40 ms，下一轮在第 50 ms 开始，吞吐达到你算出的 **80,000 token/s**。瓶颈转到 GPU 路径，其中还包括 4 ms 的数据复制。\n\n## 7.2 GPU 计时：同一批矩阵乘法，为什么有三个耗时？\n\n假设我们准备优化上一节的前向投影 \\(Y=XW\\)。在 Python 里用计时器包住 100 次矩阵乘法，循环只花了 2 ms。能不能把 2 ms 除以 100，就说一次矩阵乘法耗时 20 μs？\n\n先看 GPU 的工作方式。CPU 把矩阵乘法提交到 CUDA 流（stream），同一条流中的操作按顺序执行。**CPU 可以在 GPU 算完第一项之前，就继续提交第二项。** 因此，Python 跑到循环末尾和 GPU 写完最后一个结果，是两个不同的时刻。[PyTorch 官方文档：异步执行与 CUDA 流](https://docs.pytorch.org/docs/main/notes/cuda.html#asynchronous-execution)\n\n**把三个读数放在同一条时间线上。** 假设输入和输出都已在显存中，经过预热后得到以下示例时间戳。\n\n| 时刻 | CPU | GPU |\n|---|---|---|\n| 0 ms | 开始计时，提交工作 | 此前的工作已完成 |\n| 0.2 ms | 继续提交 | 执行到起始 Event |\n| 2.0 ms | 结束提交，开始等待 | 仍有矩阵乘法在执行 |\n| 20.2 ms | 等待同步返回 | 执行到结束 Event |\n| 20.5 ms | 同步返回，停止计时 | 这批结果已就绪 |\n\n- **CPU 提交窗口为 2 ms**，包含 Python 循环、调用框架和提交工作所花的时间。队列拥塞时，这段时间也可能包含等待。\n- **CUDA Event 间隔为 20 ms**，平均每次 0.20 ms。Event 像放在流里的两个时间标记，GPU 执行到标记时记录时间。若中间 GPU 曾等 CPU 提交后续工作，这段空档也会落在两个标记之间。\n- **同步墙钟时间为 20.5 ms**，从主机开始提交到确认结果就绪。前面的 2 ms 和设备执行有重叠，不能把它们再相加。\n\n**在 PyTorch 中，三个读数可以来自同一次运行。** 下面用两个 \\(2048\\times2048\\) 的 FP16 矩阵，提前分配输出，预热 10 次，再连续测 100 次。设备使用当前单张 CUDA GPU，所有操作在同一条流上。\n\n```python\nfrom time import perf_counter\nimport torch\n\ntorch.manual_seed(7)\nx = torch.randn(2048, 2048, device=\"cuda\", dtype=torch.float16)\nw = torch.randn_like(x)\ny = torch.empty_like(x)\nstart = torch.cuda.Event(enable_timing=True)\nend = torch.cuda.Event(enable_timing=True)\n\nstart.record()\nfor _ in range(10):\n    torch.mm(x, w, out=y)\nend.record()\ntorch.cuda.synchronize()\n\nt0 = perf_counter()\nstart.record()\nfor _ in range(100):\n    torch.mm(x, w, out=y)\nend.record()\nt1 = perf_counter()\ntorch.cuda.synchronize()\nt2 = perf_counter()\n\nprint(\"CPU 提交窗口 (ms)\", (t1 - t0) * 1000)\nprint(\"CUDA Event 间隔 (ms)\", start.elapsed_time(end))\nprint(\"同步墙钟时间 (ms)\", (t2 - t0) * 1000)\n```\n\n第一次同步把预热工作排除在计时窗口外，第二次同步保证读取结果时这批操作已经完成。若把同步放进循环，每次都要等上一项做完才能提交下一项，测到的就会包含 100 次主机等待和重新提交的开销。\n\n**用哪个读数判断优化有效？** 比较同一条流上两种投影实现，可以先核对输出误差，再比较多轮 Event 间隔。要回答“训练每秒多处理了多少有效 token”，则要把计时窗口扩到连续多个完整 step，包含取数、复制、前向、反向和更新，用有效 token 总数除以同步墙钟时间。上节方案 A 恰好说明了为什么这两个结果可能不同：即使 GPU 上的反向确实更快，下一批数据仍要等到第 60 ms 才就绪。\n\n本机检查时只剩 141–180 MiB 可用显存，仓库虚拟环境也未安装 PyTorch。本节代码未在 GPU 上运行，表中的数字用于解释计时口径。\n\n**理解检查**\n\n1. 一次测试中，100 次矩阵乘法的 CPU 提交窗口为 3 ms，Event 间隔为 24 ms，同步墙钟时间为 25 ms。按设备时间线，平均每次矩阵乘法耗时多少？为什么不能把 3 ms 和 24 ms 相加当作总耗时？\n2. 优化后 Event 间隔从 24 ms 降到 16 ms，但连续 100 个训练 step 的有效 token/s 几乎没变。结合 7.1，你会去 profiler 时间线上找什么现象，来验证“GPU 在等下一批数据”这个猜测？",
+      "channel": "final",
+      "sequence": 337
+    },
+    {
+      "id": 338,
+      "role": "user",
+      "content": "1. **平均每次矩阵乘法耗时** 0.24ms，因为 **CPU 提交任务和 GPU 执行任务是异步且时间重叠的**。  2. 可以寻找 **GPU 流上存在周期性的空闲空档（Idle Gap），且优化后空档变长**  这种现象。\n\n今天就到这里，上传对应commit",
+      "sequence": 338
+    },
+    {
+      "id": 339,
+      "role": "assistant",
+      "content": "第一题正确，按 Event 间隔计算，平均每次 **0.24 ms**。CPU 提交和 GPU 执行有重叠，直接相加会重复计时。第二题抓住了周期性空档变长的现象。再看空档是否持续到下一批数据就绪，随后是否立即开始从主机向 GPU 拷贝。这些时间点反复吻合，才更能支持“GPU 在等数据”的判断。",
+      "channel": "final",
+      "sequence": 339
     }
   ],
   "sources": [
