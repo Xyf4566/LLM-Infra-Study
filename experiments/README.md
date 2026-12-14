@@ -5,6 +5,8 @@
 - [第一章：n-gram、平滑与泛化](01-ngram/ngram.ipynb)
 - [第二章：神经语言模型前向计算](02-neural-lm/forward.ipynb)
 - [第二章：输出层反向传播](02-neural-lm/backward.ipynb)
+- [第七章：GPU 计时与 Profiler 时间线](07-gpu-performance/timing.ipynb)（需支持 CUDA 事件采集的 PyTorch 内核）
+- [第七章：线性投影与算术强度](07-gpu-performance/projection.ipynb)（需 CUDA 版 PyTorch）
 
 Notebook 将讲解、代码与运行输出组织在一起；要调整参数，在 Jupyter 中重新运行单元。
 
